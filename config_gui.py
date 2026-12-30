@@ -967,8 +967,8 @@ class ActivityPage(ctk.CTkFrame, PageBase):
                 r = json.loads(line)
             except ValueError:
                 continue
-            parts = [f"{r[k]} {t}" for k, t in (("new", "nuevos"), ("changed", "modificados"),
-                                                ("deleted", "borrados")) if r[k]]
+            parts = [f"{r[k]} {t if r[k] == 1 else t + 's'}" for k, t in (
+                ("new", "nuevo"), ("changed", "modificado"), ("deleted", "borrado")) if r[k]]
             if r["problem_count"]:
                 parts.append(f"{r['problem_count']} sin copiar")
             if r["failed"]:

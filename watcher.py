@@ -24,6 +24,7 @@ from constants import (
     STATUS_FILE, UPDATER_TASK_NAME,
 )
 from drive_detector import find_target_drive
+from icon import draw_icon
 from logger_setup import setup_logger
 from winutil import NO_WINDOW, SingleInstance, is_running, read_json, remove_file
 
@@ -45,9 +46,9 @@ def program(name):
     return [sys.executable, os.path.join(APP_DIR, script)]
 
 
-def make_icon(color):
-    from icon import draw_icon
-    return draw_icon(64, color)
+def make_icon(state):
+    state = state if state in COLORS else "ok"
+    return draw_icon(64, COLORS[state], state)
 
 
 class Schedule:
@@ -274,7 +275,7 @@ class BackupWatcher:
         shown = self.state()
         if self.icon and shown != self._shown:
             self._shown = shown
-            self.icon.icon = make_icon(COLORS.get(shown[0], COLORS["ok"]))
+            self.icon.icon = make_icon(shown[0])
             self.icon.title = f"BackupTool - {shown[1]}"
             self.icon.update_menu()
 
@@ -303,7 +304,7 @@ class BackupWatcher:
             return
         self.logger.info("Vigilante iniciado")
         item = pystray.MenuItem
-        self.icon = pystray.Icon("BackupTool", make_icon(COLORS["ok"]), "BackupTool", pystray.Menu(
+        self.icon = pystray.Icon("BackupTool", make_icon("ok"), "BackupTool", pystray.Menu(
             item(lambda _: self.state()[1], None, enabled=False),
             pystray.Menu.SEPARATOR,
             item("Abrir BackupTool", self.open_app, default=True),
