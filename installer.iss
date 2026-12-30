@@ -31,6 +31,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=no
+UsedUserAreasWarning=no
 #ifdef TestBuild
 PrivilegesRequired=lowest
 #else
@@ -50,6 +51,13 @@ Name: "desktopicon"; Description: "Crear acceso directo en el Escritorio"
 [InstallDelete]
 ; Restos de la version anterior (la 1.0 arrastraba numpy y otras librerias sin usar)
 Type: filesandordirs; Name: "{app}\_internal"
+#ifndef TestBuild
+; Accesos directos de la 1.0, que tenian otros nombres o estaban en otro escritorio
+Type: files; Name: "{userdesktop}\BackupTool.lnk"
+Type: files; Name: "{group}\BackupTool Configuracion.lnk"
+Type: files; Name: "{group}\BackupTool Watcher.lnk"
+Type: files; Name: "{group}\Desinstalar BackupTool.lnk"
+#endif
 
 [Files]
 Source: "dist\BackupTool\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
