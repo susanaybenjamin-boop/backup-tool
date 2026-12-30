@@ -104,6 +104,7 @@ class App(ui.AdaptiveWindow):
         self.usage = None
         self.history_size = 0
         self.granted = True
+        self._granted_at = 0
         self._reporting = False
         self.update_info = None
         self.engine = None
@@ -258,9 +259,8 @@ class App(ui.AdaptiveWindow):
             messagebox.showerror("BackupTool", f"Algo ha fallado: {error[1]}\n\n"
                                                "El detalle está en Actividad, en el registro.", parent=self)
         finally:
-            self.granted = True
-        self._granted_at = 0
-        self._reporting = False
+            self._reporting = False
+
     # ----- configuracion -----
 
     def mark_dirty(self, *_):
