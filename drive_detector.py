@@ -4,6 +4,8 @@ import ctypes
 import os
 import string
 
+from constants import LAST_BACKUP_FILE
+
 
 def get_all_drives():
     """Retorna lista de unidades conectadas con letra, etiqueta y tipo."""
@@ -61,27 +63,25 @@ def find_target_drive(config):
     Busca la unidad destino configurada.
     Prioridad: nombre de volumen > letra de unidad.
     Retorna la letra de unidad (ej: "E:") o None.
+
+    Si hay nombre configurado y no aparece, la letra solo vale cuando ese disco ya
+    contiene una copia nuestra: otro USB que coja la misma letra no es el destino.
     """
     drives = get_all_drives()
-
-    # Buscar por nombre de volumen
-    if config.target_volume_name:
-        target_name = config.target_volume_name.strip().upper()
+    name = config.target_volume_name.strip().upper()
+    if name:
         for drive in drives:
-            if drive["label"].upper() == target_name:
-                if is_drive_ready(drive["letter"]):
-                    return drive["letter"]
+            if drive["label"].upper() == name and is_drive_ready(drive["letter"]):
+                return drive["letter"]
 
-    # Fallback: buscar por letra de unidad
-    if config.target_drive_letter:
-        target_letter = config.target_drive_letter.strip().upper()
-        if not target_letter.endswith(":"):
-            target_letter += ":"
+    letter = config.target_drive_letter.strip().upper().rstrip("\\").rstrip(":")
+    if letter:
+        letter += ":"
         for drive in drives:
-            if drive["letter"] == target_letter:
-                if is_drive_ready(drive["letter"]):
-                    return drive["letter"]
-
+            if drive["letter"] == letter and is_drive_ready(letter):
+                mark = os.path.join(letter + "\\", config.backup_subfolder, LAST_BACKUP_FILE)
+                if not name or os.path.exists(mark):
+                    return letter
     return None
 
 
