@@ -601,7 +601,14 @@ class HomePage(ui.ScrollPage, PageBase):
             if self.badge_state != "busy":
                 self.set_badge("busy")
             app._home_sig = None
+            # abierta a mitad de una copia: el disco y las carpetas se ven igual
+            seen = (status.get("when"), app.drive, len(app.config_data.sources))
+            if seen != self.busy_sig:
+                self.busy_sig = seen
+                self.show_disk()
+                self.show_rows(status)
             return
+        self.busy_sig = None
         sig = (status.get("when"), app.drive, app.usage and app.usage.free, app.history_size,
                len(app.config_data.sources), ago(status.get("when")))
         if sig == app._home_sig:
@@ -623,7 +630,7 @@ class HomePage(ui.ScrollPage, PageBase):
         self.show_disk()
         self.show_rows(status)
 
-    badge_state = None
+    badge_state = busy_sig = None
 
     def set_badge(self, state):
         self.badge_state = state

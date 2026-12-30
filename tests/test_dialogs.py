@@ -166,3 +166,14 @@ def test_progreso_visible_en_todas_las_paginas(app, monkeypatch):
         app._poll()     # y luego se quita
         app.update()
         assert not side.winfo_viewable()
+
+
+def test_abierta_a_mitad_de_copia_ensena_las_carpetas(app, monkeypatch):
+    home = app.pages["home"]
+    drawn = []
+    monkeypatch.setattr(home, "show_rows", drawn.append)
+    progress = {"source": "Documents", "phase": "Copiando", "total": 10, "done": 4}
+    home.busy_sig = None
+    for _ in range(3):
+        home.update_state({"when": "2026-01-01T10:00:00", "result": "ok"}, progress)
+    assert len(drawn) == 1      # se dibuja, y solo una vez
