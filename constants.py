@@ -22,6 +22,7 @@ LOG_FILE = os.path.join(LOG_DIR, "backup.log")
 STATE_DIR = os.path.join(DATA_DIR, "estado")
 STATUS_FILE = os.path.join(STATE_DIR, "ultimo.json")       # resultado del ultimo backup
 PROGRESS_FILE = os.path.join(STATE_DIR, "progreso.json")   # backup en curso
+CHANGES_FILE = os.path.join(STATE_DIR, "cambios.json")     # del vigilante al motor
 RUNS_FILE = os.path.join(STATE_DIR, "actividad.jsonl")     # historico de ejecuciones
 WINDOW_FILE = os.path.join(STATE_DIR, "ventana.json")
 REOPEN_FLAG = os.path.join(STATE_DIR, "reabrir.flag")      # reabrir la app tras actualizar
@@ -38,6 +39,7 @@ UPDATE_DIR = os.path.join(APP_DIR, "updates")
 UPDATE_STATUS_FILE = os.path.join(UPDATE_DIR, "status.json")
 
 DEFAULT_CONFIG = {
+    "config_version": 2,
     "sources": [],
     "target_volume_name": "",
     "target_drive_letter": "",
@@ -45,8 +47,8 @@ DEFAULT_CONFIG = {
     "max_backups": 5,
     "exclude_patterns": ["*.tmp", "Thumbs.db", "desktop.ini", "$RECYCLE.BIN"],
     "backup_subfolder": "Backups",
-    "watch_debounce_seconds": 30,
-    "min_interval_minutes": 5,
+    "watch_debounce_seconds": 10,
+    "min_interval_minutes": 1,
     "history_enabled": True,
     "history_days": 30,
     "history_max_gb": 20,

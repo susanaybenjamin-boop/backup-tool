@@ -25,6 +25,11 @@ class BackupConfig:
         # 1.0: "max_history_snapshots = 0" significaba historial apagado
         if "history_enabled" not in data and data.get("max_history_snapshots") == 0:
             config.history_enabled = False
+        # Hasta la 2.1.3 se copiaba mas despacio. Quien no toco los tiempos pasa a los nuevos.
+        if "config_version" not in data:
+            for key, before in (("watch_debounce_seconds", 30), ("min_interval_minutes", 5)):
+                if data.get(key) == before:
+                    setattr(config, key, DEFAULT_CONFIG[key])
         config.assign_destinations()
         return config
 

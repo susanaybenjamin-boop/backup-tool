@@ -16,8 +16,12 @@ class ShutdownBlocker:
     _WM_QUERYENDSESSION = 0x0011
     _WM_ENDSESSION      = 0x0016
 
-    def __init__(self, reason: str = "Copia de seguridad en curso. Se reiniciará al terminar…"):
+    def __init__(self, reason: str = "Copia de seguridad en curso. Se apagará al terminar…",
+                 on_query=None):
+        """Con 'on_query' solo bloquea si hace falta: se llama cuando Windows pregunta si puede
+        cerrar, y retorna el motivo para esperar o None. Tiene que contestar al momento."""
         self._reason = reason
+        self._on_query = on_query
         self._hwnd: int | None = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
@@ -63,7 +67,17 @@ class ShutdownBlocker:
 
         def wnd_proc(hwnd, msg, wparam, lparam):
             if msg == _self._WM_QUERYENDSESSION:
-                return 0 if not _self._allow_shutdown else 1
+                if _self._allow_shutdown:
+                    return 1
+                if _self._on_query:
+                    try:
+                        reason = _self._on_query()
+                    except Exception:
+                        reason = None
+                    if not reason:
+                        return 1
+                    user32.ShutdownBlockReasonCreate(hwnd, reason)
+                return 0
             if msg == _self._WM_ENDSESSION:
                 if wparam:
                     user32.PostQuitMessage(0)
@@ -106,7 +120,8 @@ class ShutdownBlocker:
 
         if hwnd:
             self._hwnd = hwnd
-            user32.ShutdownBlockReasonCreate(hwnd, self._reason)
+            if not self._on_query:
+                user32.ShutdownBlockReasonCreate(hwnd, self._reason)
 
         self._ready.set()
 

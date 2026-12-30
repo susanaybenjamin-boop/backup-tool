@@ -62,6 +62,7 @@ class SourceReport:
         self.problems, self.problem_count = [], 0
         self.notes = []
         self.failed = None
+        self.scope = None  # carpetas miradas; None = todas
 
     def problem(self, rel, why):
         self.problem_count += 1
@@ -73,10 +74,31 @@ class SourceReport:
         return ERROR if self.failed else WARN if self.problem_count else OK
 
     def to_dict(self):
-        data = {k: v for k, v in vars(self).items()}
+        data = {k: v for k, v in vars(self).items() if k != "scope"}
         data["result"] = self.result
         data["when"] = datetime.now().isoformat(timespec="seconds")
         return data
+
+    def merged(self, old):
+        """Como to_dict, pero si solo se miro una parte conserva lo que se sabia del resto."""
+        data = self.to_dict()
+        if self.scope is None or self.failed or not old:
+            return data
+        data["files"] = max(0, old["files"] + self.new - self.deleted)
+        data["size"] = old["size"]
+        data["notes"] = old["notes"] + [n for n in self.notes if n not in old["notes"]]
+        if not old["failed"]:
+            kept = [p for p in old["problems"] if not self._looked(p["archivo"])]
+            unlisted = old["problem_count"] - len(old["problems"])
+            data["problems"] = (self.problems + kept)[:MAX_PROBLEMS]
+            data["problem_count"] = self.problem_count + len(kept) + unlisted
+            data["result"] = WARN if data["problem_count"] else OK
+        return data
+
+    def _looked(self, rel):
+        folder = os.path.dirname(rel)
+        return folder in self.scope or any(
+            deep and (not p or (rel + "\\").startswith(p + "\\")) for p, deep in self.scope.items())
 
 
 class Plan:
@@ -105,6 +127,7 @@ class BackupEngine:
         self.reports = []
         self.message = ""
         self.history = None
+        self.changes = {}  # nombre de origen -> {carpeta: entera}; vacio = todo
         self._last_progress = 0
         self._on_progress = on_progress or (lambda data: write_json(PROGRESS_FILE, data))
 
@@ -112,8 +135,13 @@ class BackupEngine:
     # Entrada                                                              #
     # ------------------------------------------------------------------ #
 
-    def run(self, only=None):
-        """Hace el backup. 'only' limita a esos nombres de origen. Retorna codigo EXIT_*."""
+    def run(self, only=None, changes=None):
+        """Hace el backup. Retorna codigo EXIT_*.
+
+        'only' limita a esos nombres de origen. 'changes' limita ademas algunos de ellos a las
+        carpetas que han cambiado: {nombre: {carpeta: True si hay que mirarla entera}}.
+        """
+        self.changes = changes or {}
         lock = SingleInstance("motor")
         if not lock.acquire():
             self.logger.info("Ya hay otro backup en curso; este no hace falta.")
@@ -224,8 +252,15 @@ class BackupEngine:
         if os.path.isfile(long_path(src)):
             self._plan_file(src, dst, plan, report)
         else:
-            self._scan(long_path(src), long_path(dst), "", plan, report, False, ())
-            if not report.files and not report.problem_count and plan.dest_files >= EMPTY_GUARD:
+            scope = self._scope(long_path(src), long_path(dst), self.changes.get(report.name))
+            report.scope = scope
+            for rel, deep in ({"": True} if scope is None else scope).items():
+                in_db = any(os.path.exists(os.path.join(long_path(src), p, "ibdata1"))
+                            for p in self._parents(rel))
+                self._scan(os.path.join(long_path(src), rel) if rel else long_path(src),
+                           os.path.join(long_path(dst), rel) if rel else long_path(dst),
+                           rel, plan, report, in_db, (), deep)
+            if scope is None and not report.files and not report.problem_count and plan.dest_files >= EMPTY_GUARD:
                 report.failed = (f"La carpeta aparece vacia y su copia tiene {plan.dest_files} "
                                  "archivos. No se ha borrado nada.")
                 self.logger.error(f"{src}: {report.failed}")
@@ -240,6 +275,35 @@ class BackupEngine:
             f"{fmt_bytes(report.bytes)} copiados, {report.problem_count} avisos")
         for p in report.problems[:20]:
             self.logger.warning(f"  {p['archivo']}: {p['motivo']}")
+
+    @staticmethod
+    def _parents(rel):
+        """Carpetas que contienen a 'rel', de fuera a dentro: a\\b\\c -> "", a, a\\b"""
+        parts = rel.split("\\") if rel else []
+        return ["\\".join(parts[:i]) for i in range(len(parts))]
+
+    def _scope(self, src, dst, folders):
+        """Carpetas que hay que mirar, o None para mirar el origen entero.
+
+        Si una carpeta falta en el origen o en la copia, se mira la que la contiene: ahi se ve
+        que la han borrado o que es nueva.
+        """
+        if folders is None or self.config.backup_type == "full":
+            return None
+        try:
+            if not os.listdir(src) or not os.listdir(dst):
+                return None
+        except OSError:
+            return None
+        scope = {}
+        for rel, deep in folders.items():
+            while rel and not (os.path.isdir(os.path.join(src, rel))
+                               and os.path.isdir(os.path.join(dst, rel))):
+                rel, deep = os.path.dirname(rel), False
+            if not any(self._excluded(p) or p.lower() in SYSTEM_DIRS for p in rel.split("\\")):
+                scope[rel] = scope.get(rel, False) or deep
+        return {rel: deep for rel, deep in scope.items()
+                if not any(scope.get(p) for p in self._parents(rel))}
 
     def _excluded(self, name):
         low = name.lower()
@@ -286,8 +350,11 @@ class BackupEngine:
                 out[e.name.lower()] = (e.name, is_dir, st.st_size, st.st_mtime, link)
         return out
 
-    def _scan(self, src, dst, rel, plan, report, in_db, links):
-        """Compara una carpeta con su copia y apunta en el plan lo que hay que hacer."""
+    def _scan(self, src, dst, rel, plan, report, in_db, links, deep=True):
+        """Compara una carpeta con su copia y apunta en el plan lo que hay que hacer.
+
+        Sin 'deep' solo entra en las subcarpetas que aun no estan en la copia.
+        """
         try:
             entries = self._list(src, exact=True)
         except OSError as e:
@@ -326,7 +393,8 @@ class BackupEngine:
                 if old and not old[1]:
                     plan.dest_files += 1
                     plan.deletes.append((d, rel_name))
-                subdirs.append((s, d, rel_name, link))
+                if deep or not (old and old[1]):
+                    subdirs.append((s, d, rel_name, link))
                 continue
             report.files += 1
             report.size += size
@@ -508,9 +576,9 @@ class BackupEngine:
 
     def _save_result(self, root, result, seconds, only):
         when = datetime.now().isoformat(timespec="seconds")
-        fresh = {r.name: r.to_dict() for r in self.reports}
+        old = {s["name"]: s for s in (read_json(STATUS_FILE, {}) or {}).get("sources", [])}
+        fresh = {r.name: r.merged(old.get(r.name)) for r in self.reports}
         if only:  # copia parcial: los demas origenes conservan su ultimo resultado
-            old = {s["name"]: s for s in (read_json(STATUS_FILE, {}) or {}).get("sources", [])}
             names = [s["dest"] for s in self.config.sources]
             fresh = {n: fresh.get(n) or old[n] for n in names if n in fresh or n in old}
         overall = ERROR if self.message else max(
@@ -540,9 +608,19 @@ class BackupEngine:
         except OSError:
             pass
         failed = [r.name for r in self.reports if r.failed]
+        small = result == OK and bool(self.changes)
+        if small and lines:  # las copias pequenas de una misma hora van en una sola linea
+            try:
+                last = json.loads(lines[-1])
+            except ValueError:
+                last = {}
+            if last.get("small") and last["when"][:13] == when[:13]:
+                lines.pop()
+                seconds += last["seconds"]
+                total = {k: v + last[k] for k, v in total.items()}
         lines.append(json.dumps({"when": when, "result": result, "seconds": round(seconds, 1),
-                                 "message": self.message, "failed": failed, **total},
-                                ensure_ascii=False))
+                                 "message": self.message, "failed": failed, "small": small,
+                                 **total}, ensure_ascii=False))
         with open(RUNS_FILE, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
 
@@ -550,6 +628,7 @@ class BackupEngine:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--only", action="append", help="nombre de origen (repetible)")
+    parser.add_argument("--changes", help="JSON con las carpetas que han cambiado")
     args = parser.parse_args()
 
     logger = setup_logger()
@@ -563,7 +642,8 @@ def main():
     blocker = ShutdownBlocker()
     blocker.start()
     try:
-        code = BackupEngine(config, logger).run(only=args.only)
+        code = BackupEngine(config, logger).run(
+            only=args.only, changes=read_json(args.changes) if args.changes else None)
     finally:
         blocker.stop()
     sys.exit(code)

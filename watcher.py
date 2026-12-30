@@ -1,7 +1,8 @@
 """Vigilante: icono en la bandeja y unico automatismo de copia.
 
-Copia solo los origenes que han cambiado, tras un rato de calma; una vez por hora, al
-arrancar y al reconectar el disco hace una pasada completa por si se escapo algo.
+Copia solo las carpetas que han cambiado, tras unos segundos de calma; una vez por hora, al
+arrancar y al reconectar el disco hace una pasada completa por si se escapo algo. Si se apaga
+el equipo con cambios sin copiar, pide a Windows que espere y los copia antes.
 """
 
 import fnmatch
@@ -19,17 +20,22 @@ from watchdog.observers import Observer
 import permissions
 import updater
 from backup_config import BackupConfig
+from backup_engine import BackupEngine
 from constants import (
-    APP_DIR, CONFIG_FILE, EXIT_BUSY, EXIT_NO_DRIVE, EXIT_OK, EXIT_WARNINGS, FROZEN, REOPEN_FLAG,
+    APP_DIR, CHANGES_FILE, CONFIG_FILE, EXIT_BUSY, EXIT_NO_DRIVE, EXIT_OK, EXIT_WARNINGS, FROZEN, REOPEN_FLAG,
     STATUS_FILE, UPDATER_TASK_NAME,
 )
 from drive_detector import find_target_drive
 from icon import draw_icon
 from logger_setup import setup_logger
-from winutil import NO_WINDOW, SingleInstance, is_running, read_json, remove_file
+from shutdown_blocker import ShutdownBlocker
+from winutil import NO_WINDOW, SingleInstance, is_running, read_json, remove_file, write_json
 
+CLOSING_TEXT = "Guardando los últimos cambios en la copia de seguridad. Se apagará al terminar…"
 SKIP = ["~*", "*.tmp", "*.lock", "*.swp", "*.pyc", "*.part", "*.crdownload", "*.log"]
-MAX_WAIT = 600            # aunque no dejen de llegar cambios, no esperar mas de 10 minutos
+MAX_WAIT = 120            # aunque no dejen de llegar cambios, no esperar mas de 2 minutos
+MAX_FOLDERS = 300         # con mas carpetas cambiadas sale a cuenta mirar el origen entero
+RETRY_AFTER, RETRIES = 300, 3   # archivos que no se dejaron copiar
 FULL_EVERY = 3600
 UPDATE_EVERY = 6 * 3600
 STALE_DAYS = 3
@@ -51,21 +57,43 @@ def make_icon(state):
     return draw_icon(64, COLORS[state], state)
 
 
+def relative(root, path):
+    """Carpeta dentro del origen, "" si es el origen mismo, o None si no se puede saber."""
+    if not root:
+        return None
+    root, path = os.path.normpath(root).rstrip("\\"), os.path.normpath(path)
+    if path.lower().rstrip("\\") == root.lower():
+        return ""
+    return path[len(root) + 1:] if path.lower().startswith(root.lower() + "\\") else None
+
+
 class Schedule:
     """Decide cuando toca copiar. Sin hilos ni reloj propio, para poder probarlo."""
 
     def __init__(self, now, debounce, min_interval):
         self.debounce, self.min_interval = debounce, min_interval
-        self.pending = set()
+        self.pending = {}  # nombre de origen -> {carpeta: entera}, o None para mirarlo todo
+        self.retries = 0
         self.first = self.last = 0
         self.last_end = None
         self.next_full = now + 60
 
-    def change(self, name, now):
+    def change(self, name, now, folder=None, deep=False):
         if not self.pending:
             self.first = now
-        self.pending.add(name)
+        self._add(name, None if folder is None else {folder: deep})
         self.last = now
+        self.retries = 0
+
+    def _add(self, name, folders):
+        known = self.pending.setdefault(name, {})
+        if known is None or folders is None:
+            self.pending[name] = None
+            return
+        for folder, deep in folders.items():
+            known[folder] = known.get(folder, False) or deep
+        if len(known) > MAX_FOLDERS:
+            self.pending[name] = None
 
     def due(self, now):
         """None, "full" o el conjunto de origenes que toca copiar."""
@@ -80,13 +108,19 @@ class Schedule:
         return None
 
     def started(self):
-        taken, self.pending = self.pending, set()
+        taken, self.pending = self.pending, {}
         return taken
 
-    def finished(self, now, full, done, taken):
+    def finished(self, now, full, done, taken, again=False):
+        """'again': algun archivo no se dejo copiar; se reintenta unas cuantas veces."""
         self.last_end = now
+        if again and not full and not self.pending and self.retries < RETRIES:
+            self.retries += 1
+            self.first = self.last = now + RETRY_AFTER
+            done = False
         if not done:
-            self.pending |= taken
+            for name, folders in taken.items():
+                self._add(name, folders)
         if full:
             self.next_full = now + (FULL_EVERY if done else 300)
 
@@ -104,7 +138,7 @@ class ChangeHandler(FileSystemEventHandler):
             return
         paths = [p for p in (event.src_path, getattr(event, "dest_path", "")) if p]
         if any(not self.ignored(p) for p in paths):
-            self._on_change()
+            self._on_change(event, [p for p in paths if not self.ignored(p)])
 
     def ignored(self, path):
         return any(fnmatch.fnmatchcase(part, p)
@@ -128,6 +162,8 @@ class BackupWatcher:
         self.update_at = time.monotonic() + 120
         self.stale_at = time.monotonic() + 600
         self._shown = None
+        self.closing = False
+        self.guard = None
 
     @staticmethod
     def _config_mtime():
@@ -140,28 +176,38 @@ class BackupWatcher:
 
     def apply_config(self):
         self.schedule.debounce = max(5, self.config.watch_debounce_seconds)
-        self.schedule.min_interval = max(0, self.config.min_interval_minutes) * 60
+        minutes = max(0, self.config.min_interval_minutes)
+        if self.config.backup_type == "full":
+            minutes = max(5, minutes)  # cada copia completa lo copia todo
+        self.schedule.min_interval = minutes * 60
         if self.observer:
             self.observer.stop()
             self.observer.join(5)
-        self.observer = Observer()
+        self.observer = Observer(timeout=0.2)  # por defecto avisa con 1 s de retraso
         for source in self.config.sources:
             path, name = source["path"], source["dest"]
             folder = path if os.path.isdir(path) else os.path.dirname(path)
             if not os.path.isdir(folder):
                 self.logger.warning(f"No se puede vigilar, no existe: {path}")
                 continue
-            handler = ChangeHandler(lambda n=name: self.on_change(n), self.config.exclude_patterns)
+            root = path if folder == path else None
+            handler = ChangeHandler(lambda e, p, n=name, r=root: self.on_change(n, r, e, p),
+                                    self.config.exclude_patterns)
             try:
                 self.observer.schedule(handler, folder, recursive=folder == path)
             except OSError as e:
                 self.logger.warning(f"No se puede vigilar {path}: {e}")
         self.observer.start()
 
-    def on_change(self, name):
-        if not self.paused:
-            with self.lock:
-                self.schedule.change(name, time.monotonic())
+    def on_change(self, name, root, event, paths):
+        if self.paused:
+            return
+        now = time.monotonic()
+        with self.lock:
+            for path in paths:
+                self.schedule.change(name, now, relative(root, os.path.dirname(path)))
+                if event.is_directory and event.event_type in ("created", "moved"):
+                    self.schedule.change(name, now, relative(root, path), True)
 
     # ----- bucle -----
 
@@ -207,7 +253,7 @@ class BackupWatcher:
             self.start_backup(due)
 
     def start_backup(self, due="full"):
-        if self.running:
+        if self.running or self.closing:
             return
         self.running = True
         threading.Thread(target=self._backup, args=(due,), daemon=True).start()
@@ -221,13 +267,18 @@ class BackupWatcher:
             cmd = program("BackupEngine")
             for name in [] if full else sorted(due):
                 cmd += ["--only", name]
+            if not full:
+                folders = {n: f for n, f in taken.items() if f is not None}
+                write_json(CHANGES_FILE, folders)
+                cmd += ["--changes", CHANGES_FILE]
             code = subprocess.run(cmd, creationflags=NO_WINDOW).returncode
         except OSError as e:
             self.logger.error(f"No se pudo lanzar el motor: {e}")
         finally:
             with self.lock:
                 done = code not in (None, EXIT_BUSY, EXIT_NO_DRIVE)
-                self.schedule.finished(time.monotonic(), full, done, taken)
+                self.schedule.finished(time.monotonic(), full, done, taken,
+                                       again=code == EXIT_WARNINGS)
             self.running = False
         if code not in (EXIT_BUSY, EXIT_NO_DRIVE):
             result = {EXIT_OK: "ok", EXIT_WARNINGS: "avisos"}.get(code, "error")
@@ -236,6 +287,61 @@ class BackupWatcher:
                 self.notify("La copia ha fallado. Abre BackupTool para ver el motivo.")
             self.last_result = result
         self.refresh()
+
+    # ----- apagado -----
+
+    def on_shutdown(self):
+        """Windows pregunta si puede cerrar. Retorna el motivo para que espere, o None."""
+        if self.closing:
+            return CLOSING_TEXT
+        if self.paused or not self.connected:
+            return None
+        if not (self.running or self.schedule.pending):
+            time.sleep(0.6)  # lo que se acaba de guardar puede estar aun en camino
+            if not (self.running or self.schedule.pending):
+                return None
+        self.closing = True
+        threading.Thread(target=self.last_backup, daemon=True).start()
+        return CLOSING_TEXT
+
+    def last_backup(self):
+        """Copia lo pendiente dentro de este proceso: con Windows cerrandose no es seguro
+        poder arrancar otro."""
+        try:
+            while self.running:
+                time.sleep(0.2)
+            for _ in range(5):  # otros programas guardan cosas mientras se cierran
+                with self.lock:
+                    taken = self.schedule.started()
+                if not taken:
+                    break
+                self.logger.info(f"Windows se cierra: copiando lo pendiente de {', '.join(taken)}")
+                code = self.copy_here(taken)
+                with self.lock:
+                    self.schedule.finished(time.monotonic(), False, code != EXIT_NO_DRIVE, taken)
+                if code == EXIT_NO_DRIVE:
+                    break
+                time.sleep(0.6)
+            self.logger.info("Listo para apagar")
+        except Exception as e:
+            self.logger.error(f"Fallo la copia al apagar: {e}", exc_info=True)
+        finally:
+            self.guard.stop()  # aqui Windows sigue con el apagado
+        time.sleep(60)
+        self.closing = False   # si seguimos vivos, se cancelo el apagado
+        self.start_guard()
+
+    def copy_here(self, taken):
+        while True:
+            code = BackupEngine(self.config, self.logger).run(
+                only=list(taken), changes={n: f for n, f in taken.items() if f is not None})
+            if code != EXIT_BUSY:
+                return code
+            time.sleep(1)
+
+    def start_guard(self):
+        self.guard = ShutdownBlocker(on_query=self.on_shutdown)
+        self.guard.start()
 
     def warn_if_stale(self):
         when = (read_json(STATUS_FILE, {}) or {}).get("when")
@@ -315,6 +421,10 @@ class BackupWatcher:
         if os.path.exists(REOPEN_FLAG):  # la aplicacion se cerro para actualizarse
             remove_file(REOPEN_FLAG)
             self.open_app()
+
+        # pystray contesta "no" a todo lo que no conoce, y Windows lo tomaba por un bloqueo.
+        self.icon._message_handlers[0x0011] = lambda wparam, lparam: 1  # WM_QUERYENDSESSION
+        self.start_guard()
 
         def ready(icon):
             icon.visible = True

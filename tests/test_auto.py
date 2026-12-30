@@ -69,7 +69,7 @@ def test_calendario():
     assert s.due(141) is None                      # intervalo minimo entre copias
     assert s.due(400) == {"A"}
     t = s.started(); s.change("B", 410); s.finished(420, False, False, t)
-    assert s.pending == {"A", "B"}                 # fallida: no se pierde nada
+    assert set(s.pending) == {"A", "B"}                 # fallida: no se pierde nada
     for x in range(720, 1100, 10):
         s.change("B", x)
     assert s.due(1095) == {"A", "B"}               # cambios sin parar: no espera para siempre
