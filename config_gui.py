@@ -1,5 +1,6 @@
 """Aplicacion BackupTool: estado, carpetas, restauracion, actividad y ajustes."""
 
+import gc
 import json
 import os
 import queue
@@ -121,6 +122,7 @@ def tail(path, lines=400):
 
 class App(ui.AdaptiveWindow):
     def __init__(self):
+        gc.disable()  # la hace _collect
         self.config_data = BackupConfig.load()
         ctk.set_appearance_mode(self.config_data.appearance)
         super().__init__(fg_color=ui.BG)
@@ -161,6 +163,7 @@ class App(ui.AdaptiveWindow):
         self.reveal()
         self.after(100, self._drain)
         self.after(200, self._poll)
+        self.after(1000, self._collect)
         self.background(self._read_environment, self._environment_ready)
         self.after(1500, self.check_updates)
 
@@ -242,6 +245,19 @@ class App(ui.AdaptiveWindow):
             pass
         finally:
             self.after(100, self._drain)
+
+    def _collect(self):
+        """Limpieza de memoria, siempre desde la ventana.
+
+        Python la hace en el hilo que toque. Si es uno secundario y encuentra restos de tkinter,
+        espera a la ventana, y si la ventana espera a ese hilo se quedan colgados los dos.
+        """
+        young, _, old = gc.get_count()
+        if old > 10:
+            gc.collect()
+        elif young > 700:
+            gc.collect(1)
+        self.after(1000, self._collect)
 
     def _read_environment(self):
         started = time.monotonic()

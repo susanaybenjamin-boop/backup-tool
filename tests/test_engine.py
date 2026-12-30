@@ -171,10 +171,10 @@ def test_archivo_bloqueado_es_aviso_y_conserva_la_copia(env):
 def test_carpeta_ilegible_no_se_borra_de_la_copia(env, monkeypatch):
     env.write("priv/a"), env.write("b"), env.run()
     real = be.BackupEngine._list
-    def fake(folder):
+    def fake(folder, **kw):
         if folder.endswith("src\\priv") and "copia" not in folder:
             raise PermissionError(13, "x", folder, 5)
-        return real(folder)
+        return real(folder, **kw)
     monkeypatch.setattr(be.BackupEngine, "_list", staticmethod(fake))
     env.run(1)
     assert env.result == "avisos" and env.copy("priv/a").exists()
@@ -278,3 +278,39 @@ def test_mutex_entre_procesos():
     cwd = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     out = lambda: subprocess.run([sys.executable, "-c", code], cwd=cwd, capture_output=True, text=True).stdout.strip()
     assert out() == "True"; a.release(); assert out() == "False"
+
+
+def test_archivo_que_otro_programa_mantiene_abierto_se_actualiza(env):
+    """El listado de la carpeta no refleja lo escrito hasta que se cierra el archivo."""
+    with open(env.src / "vivo.log", "ab", 0) as f:
+        f.write(b"a" * 100)
+        env.run()
+        f.write(b"b" * 5000)
+        r = env.run(2)
+        assert (r.changed, env.copy("vivo.log").stat().st_size) == (1, 5100)
+
+
+def test_base_de_datos_abierta_con_el_mismo_tamano_se_actualiza(env):
+    p = env.write("datos.ibd", "a" * 100)
+    with open(p, "r+b", 0) as f:
+        env.run()
+        f.write(b"b" * 100)
+        assert env.run(2).changed == 1
+        assert env.copy("datos.ibd").read_bytes() == b"b" * 100
+
+
+def test_cambio_a_mitad_de_la_copia_se_recoge_en_la_siguiente(env, monkeypatch):
+    """La copia no puede quedarse con la fecha nueva y el contenido viejo."""
+    p = env.write("a.txt", "viejo")
+    copy2 = be.shutil.copy2
+
+    def slow_copy(src, dst):
+        copy2(src, dst)
+        p.write_text("nuevo")
+        be.shutil.copystat(src, dst)
+
+    monkeypatch.setattr(be.shutil, "copy2", slow_copy)
+    env.run()
+    monkeypatch.setattr(be.shutil, "copy2", copy2)
+    assert env.run(2).changed == 1
+    assert env.copy("a.txt").read_text() == "nuevo"

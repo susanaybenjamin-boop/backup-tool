@@ -260,8 +260,12 @@ class BackupEngine:
         return size_a != size_b or abs(time_a - time_b) > MTIME_TOLERANCE
 
     @staticmethod
-    def _list(folder):
-        """{nombre en minusculas: (nombre, es_carpeta, tamano, fecha, es_union)}"""
+    def _list(folder, exact=False):
+        """{nombre en minusculas: (nombre, es_carpeta, tamano, fecha, es_union)}
+
+        Windows no actualiza el listado de la carpeta mientras un programa mantiene abierto el
+        archivo. Con 'exact' se pregunta archivo a archivo.
+        """
         out = {}
         with os.scandir(folder) as it:
             for e in it:
@@ -274,13 +278,18 @@ class BackupEngine:
                     out[e.name.lower()] = (e.name, True, 0, 0, True)  # enlace roto
                     continue
                 is_dir = os.path.isdir(e.path) if link else e.is_dir()
+                if exact and not link and not is_dir:
+                    try:
+                        st = os.stat(e.path)
+                    except OSError:
+                        pass  # vale lo que dice el listado
                 out[e.name.lower()] = (e.name, is_dir, st.st_size, st.st_mtime, link)
         return out
 
     def _scan(self, src, dst, rel, plan, report, in_db, links):
         """Compara una carpeta con su copia y apunta en el plan lo que hay que hacer."""
         try:
-            entries = self._list(src)
+            entries = self._list(src, exact=True)
         except OSError as e:
             # Sin poder leer el origen no se sabe que falta: su copia no se toca.
             if rel and links and links[-1] == src:
@@ -437,7 +446,11 @@ class BackupEngine:
         tmp = target + TMP_SUFFIX
         archived = None
         try:
+            before = os.stat(src)
             shutil.copy2(src, tmp)
+            if os.stat(tmp).st_mtime_ns != before.st_mtime_ns:
+                # Cambio mientras se copiaba: con la fecha de antes, la proxima vez se repite.
+                os.utime(tmp, ns=(before.st_atime_ns, before.st_mtime_ns))
             if exists and self.history and versioned and self._due(report.name, rel):
                 archived = self.history.archive(target, self.stamp, report.name, rel, "modificado")
             elif exists:
