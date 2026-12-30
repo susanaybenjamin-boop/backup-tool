@@ -162,7 +162,7 @@ def test_progreso_visible_en_todas_las_paginas(app, monkeypatch):
         progress[0] = None
         app._poll()     # al terminar ensena el resultado
         assert side.head.cget("text") == "Terminada, con avisos"
-        clock[0] += 10
+        clock[0] += 20
         app._poll()     # y luego se quita
         app.update()
         assert not side.winfo_viewable()
@@ -177,3 +177,58 @@ def test_abierta_a_mitad_de_copia_ensena_las_carpetas(app, monkeypatch):
     for _ in range(3):
         home.update_state({"when": "2026-01-01T10:00:00", "result": "ok"}, progress)
     assert len(drawn) == 1      # se dibuja, y solo una vez
+
+
+def source(name, when, **changes):
+    base = dict(name=name, when=when, new=0, changed=0, deleted=0, bytes=0, problem_count=0,
+                failed=None, result="ok", problems=[], notes=[])
+    return {**base, **changes}
+
+
+STATUS = {"when": "2026-01-01T10:00:20", "seconds": 18, "result": "avisos", "message": "", "sources": [
+    source("Documentos", "2026-01-01T10:00:15", new=1, changed=1018, bytes=2048),
+    source("Escritorio", "2026-01-01T10:00:19"),
+    source("Antigua", "2026-01-01T08:00:00", new=5, problem_count=1, result="avisos")]}
+
+
+def test_resumen_solo_cuenta_la_ultima_copia():
+    head, meta, rows, same = config_gui.summarize(STATUS)
+    assert head == "Copia terminada" and "18 segundos" in meta
+    assert [(n, st) for n, _, st in rows] == [("Documentos", "ok")] and same == ["Escritorio"]
+    assert rows[0][1].startswith("1 nuevo · 1.018 modificados · ")
+    assert config_gui.summarize({})[2:] == ([], [])
+
+
+@pytest.mark.parametrize("part", ["head", "line", "bar"])
+def test_pulsar_el_aviso_abre_el_resumen(app, monkeypatch, part):
+    monkeypatch.setattr(config_gui, "read_json", lambda path, default=None: STATUS)
+    app.wide = None
+    app.on_layout(1200)
+    app.show("home")
+    app.copying._show("ok", "Copia terminada", "Pulsa para ver el resumen")
+    app.update()
+    seen = press(app, "Ver actividad")
+    target = getattr(app.copying, part)
+    inner = target._canvas if part == "bar" else target._label
+    inner.event_generate("<Button-1>", x=3, y=2)
+    app.update()
+    assert seen == ["Resumen de la copia"] and app.page == "activity"
+    app.copying.state = None
+    app.copying.pack_forget()
+
+
+@pytest.mark.parametrize("n", [40, 78, 300])
+def test_ningun_texto_del_dialogo_queda_cortado(app, n):
+    d = config_gui.ui.Dialog(app, "Largo", 480)
+    d.text("Corto", 17, "bold")
+    app.update()
+    d.text("palabra " * (n // 8))
+    d.add_button("Cerrar", True)
+    d.show(wait=False)
+    for _ in range(50):
+        app.update()
+        app.tk.call("after", 10)
+    try:
+        assert d.winfo_width() >= d.winfo_reqwidth() and d.winfo_height() >= d.winfo_reqheight()
+    finally:
+        d.close(None)

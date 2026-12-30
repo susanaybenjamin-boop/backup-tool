@@ -10,7 +10,7 @@ import threading
 import time
 import tkinter as tk
 import winreg
-from datetime import datetime
+from datetime import datetime, timedelta
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
@@ -66,6 +66,38 @@ def ago(when):
 
 def plural(n, one, many):
     return f"{n:,}".replace(",", ".") + " " + (one if n == 1 else many)
+
+
+def summarize(status):
+    """(titulo, cuando, [(carpeta, que ha pasado, estado)], [carpetas sin cambios]) de la ultima copia."""
+    try:
+        end = datetime.fromisoformat(status["when"])
+    except (KeyError, TypeError, ValueError):
+        return "Todavía no hay ninguna copia", "", [], []
+    seconds = status.get("seconds") or 0
+    start = end - timedelta(seconds=seconds + 2)
+    rows, same, worst = [], [], "error" if status.get("message") else "ok"
+    for r in status.get("sources", []):
+        # Tras una copia parcial, las demas carpetas conservan un resultado anterior
+        if datetime.fromisoformat(r["when"]) < start:
+            continue
+        parts = [plural(r[k], one, one + "s") for k, one in (
+            ("new", "nuevo"), ("changed", "modificado"), ("deleted", "borrado")) if r[k]]
+        if parts and r["bytes"]:
+            parts.append(f"{fmt_bytes(r['bytes'])} copiados")
+        if r["problem_count"]:
+            parts.append(plural(r["problem_count"], "archivo sin copiar", "archivos sin copiar"))
+        if r["failed"]:
+            parts.append(r["failed"])
+        if ["ok", "avisos", "error"].index(r["result"]) > ["ok", "avisos", "error"].index(worst):
+            worst = r["result"]
+        if parts:
+            rows.append((r["name"], " · ".join(parts), r["result"]))
+        else:
+            same.append(r["name"])
+    took = plural(max(1, round(seconds)), "segundo", "segundos") if seconds < 90 else \
+        plural(round(seconds / 60), "minuto", "minutos")
+    return CopyStatus.RESULTS[worst], f"{nice_date(end).capitalize()} · duró {took}", rows, same
 
 
 def user_folder(name, default):
@@ -152,7 +184,7 @@ class App(ui.AdaptiveWindow):
         self.version_label = ctk.CTkLabel(self.side, text=f"Versión {APP_VERSION}",
                                           font=ui.font(12), text_color=ui.SIDE_TEXT)
         self.version_label.pack(side="bottom", pady=14)
-        self.copying = CopyStatus(self.side, lambda: self.show("home"))
+        self.copying = CopyStatus(self.side, self.copy_status_clicked)
 
     def _build_savebar(self):
         self.savebar = ctk.CTkFrame(self, fg_color=ui.CARD, corner_radius=0, border_width=1,
@@ -251,6 +283,32 @@ class App(ui.AdaptiveWindow):
             self._log_seen = log_time
             self.pages["activity"].reload()
         self.after(700, self._poll)
+
+    def copy_status_clicked(self):
+        if self.copying.state == "busy":
+            self.show("home")
+        else:
+            self.show_summary(read_json(STATUS_FILE, {}) or {})
+
+    def show_summary(self, status):
+        """Que ha hecho la ultima copia, carpeta a carpeta."""
+        head, meta, rows, same = summarize(status)
+        d = ui.Dialog(self, "Resumen de la copia", 480)
+        d.text(head, 17, "bold")
+        d.text(meta, color=ui.MUTED)
+        if status.get("message"):
+            d.text(status["message"], color=ui.BAD)
+        for name, text, state in rows[:10]:
+            d.text(name, 13, "bold").pack_configure(pady=0)
+            d.text(text, color=ui.MUTED if state == "ok" else ui.STATE_COLOR[state])
+        if len(rows) > 10:
+            d.text(f"Y {plural(len(rows) - 10, 'carpeta más', 'carpetas más')}.", color=ui.MUTED)
+        if same:
+            d.text("Sin cambios: " + ", ".join(same) + ".", color=ui.MUTED)
+        d.add_button("Cerrar", None, "primary")
+        d.add_button("Ver actividad", "activity")
+        if d.show():
+            self.show("activity")
 
     def report_callback_exception(self, *error):
         """Sin consola, Tk se calla los errores y el boton parece no hacer nada."""
@@ -463,10 +521,10 @@ class App(ui.AdaptiveWindow):
 
 
 class CopyStatus(ctk.CTkFrame):
-    """Copia en curso, en el menu lateral: se ve desde cualquier pagina y al pulsar lleva a Inicio."""
+    """Copia en curso, en el menu lateral: se ve desde cualquier pagina. Al acabar abre el resumen."""
 
     RESULTS = {"ok": "Copia terminada", "avisos": "Terminada, con avisos", "error": "La copia ha fallado"}
-    SHOW_RESULT = 6  # segundos
+    SHOW_RESULT = 12  # segundos
 
     def __init__(self, side, on_click):
         super().__init__(side, fg_color=ui.SIDE_ON, corner_radius=8)

@@ -245,7 +245,12 @@ class Dialog(ctk.CTkToplevel):
         self.grab_release()
         self.destroy()
 
+    def _natural_size(self):
+        """CustomTkinter fija el tamano al cambiar de escala, aunque falten textos por poner."""
+        tk.Toplevel.geometry(self, "")
+
     def show(self, wait=True):
+        self._natural_size()
         self.update_idletasks()
         w, h = self.winfo_reqwidth(), self.winfo_reqheight()
         ax, ay, aw, ah = _work_area(self.app._monitor())
@@ -256,6 +261,7 @@ class Dialog(ctk.CTkToplevel):
         self.deiconify()
         self.lift()
         self.after(50, self._grab)
+        self.after(300, self._natural_size)  # por si la pantalla tiene otra escala
         if wait:
             self.app.wait_window(self)
         return self.answer
