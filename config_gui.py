@@ -11,7 +11,7 @@ import time
 import tkinter as tk
 import winreg
 from datetime import datetime
-from tkinter import filedialog
+from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
@@ -28,7 +28,7 @@ from history import HistoryStore, parse_stamp, restore_file
 from logger_setup import setup_logger
 from version import APP_VERSION
 from winutil import (
-    NO_WINDOW, SingleInstance, fmt_bytes, is_running, long_path, read_json, remove_file,
+    NO_WINDOW, SingleInstance, fmt_bytes, is_running, long_path, read_json, remove_file, write_json,
 )
 
 PAGES = [("home", "Inicio"), ("folder", "Carpetas"), ("restore", "Restaurar"),
@@ -104,6 +104,7 @@ class App(ui.AdaptiveWindow):
         self.usage = None
         self.history_size = 0
         self.granted = True
+        self._reporting = False
         self.update_info = None
         self.engine = None
         self._status_seen = self._log_seen = self._home_sig = None
@@ -204,9 +205,11 @@ class App(ui.AdaptiveWindow):
                 done(result)
         except queue.Empty:
             pass
-        self.after(100, self._drain)
+        finally:
+            self.after(100, self._drain)
 
     def _read_environment(self):
+        started = time.monotonic()
         drive = find_target_drive(self.config_data)
         usage = shutil.disk_usage(drive + "\\") if drive else None
         size = 0
@@ -215,11 +218,13 @@ class App(ui.AdaptiveWindow):
             size = store.total_size()
             store.close()
         granted = not permissions.can_request() or permissions.granted()
-        return drive, usage, size, granted
+        return drive, usage, size, granted, started
 
     def _environment_ready(self, result):
         first = self.drive is None and self._home_sig is None
-        self.drive, self.usage, self.history_size, self.granted = result
+        self.drive, self.usage, self.history_size, granted, started = result
+        if started > self._granted_at:  # si no, se leyo antes de conceder el permiso
+            self.granted = granted
         self._home_sig = None
         self.refresh_banner()
         if first:
@@ -243,6 +248,19 @@ class App(ui.AdaptiveWindow):
             self.pages["activity"].reload()
         self.after(700, self._poll)
 
+    def report_callback_exception(self, *error):
+        """Sin consola, Tk se calla los errores y el boton parece no hacer nada."""
+        self.logger.error("Error en la ventana", exc_info=error)
+        if self._reporting:
+            return
+        self._reporting = True
+        try:
+            messagebox.showerror("BackupTool", f"Algo ha fallado: {error[1]}\n\n"
+                                               "El detalle está en Actividad, en el registro.", parent=self)
+        finally:
+            self.granted = True
+        self._granted_at = 0
+        self._reporting = False
     # ----- configuracion -----
 
     def mark_dirty(self, *_):
@@ -301,7 +319,12 @@ class App(ui.AdaptiveWindow):
             return False
         result = permissions.request(self.winfo_id())
         self.granted = result == "ok"
+        self._granted_at = time.monotonic()
         self.refresh_banner()
+        if result == "denied":
+            ui.message(self, "Permiso no concedido",
+                       "Has cancelado el aviso de Windows. Puedes darlo cuando quieras con el botón "
+                       "«Dar permiso».")
         if result == "error":
             ui.message(self, "No se pudo completar",
                        "Windows no ha registrado los permisos. El motivo está en "
@@ -387,7 +410,7 @@ class App(ui.AdaptiveWindow):
 
     def run_update(self, info):
         started = time.time() - 2
-        open(REOPEN_FLAG, "w").close()
+        write_json(REOPEN_FLAG, {})
         if not permissions.run_task(UPDATER_TASK_NAME):
             remove_file(REOPEN_FLAG)
             ui.message(self, "No se pudo actualizar", "Windows no ha dejado arrancar el actualizador.")

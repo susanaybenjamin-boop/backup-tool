@@ -199,7 +199,7 @@ class Dialog(ctk.CTkToplevel):
 
     def __init__(self, app, title, width=460):
         super().__init__(app, fg_color=CARD)
-        self.app, self.answer, self._w = app, None, width
+        self.app, self.answer, self._text_width = app, None, width
         self.withdraw()
         self.title(title)
         self.transient(app)
@@ -212,7 +212,7 @@ class Dialog(ctk.CTkToplevel):
         self.protocol("WM_DELETE_WINDOW", lambda: self.close(None))
 
     def text(self, text, size=13, weight="normal", color=TEXT):
-        w = label(self.body, text, size, weight, color, wrap=False, wraplength=self._w)
+        w = label(self.body, text, size, weight, color, wrap=False, wraplength=self._text_width)
         w.pack(fill="x", pady=(0, 10))
         return w
 
@@ -220,6 +220,20 @@ class Dialog(ctk.CTkToplevel):
         b = button(self.foot, text, lambda: self.close(answer), kind)
         b.pack(side="right", padx=(8, 0))
         return b
+
+    def after(self, ms, func=None, *args):
+        """CustomTkinter deja temporizadores que saltan con el dialogo ya cerrado."""
+        if func is None:
+            return super().after(ms)
+
+        def guarded():
+            try:
+                if self.winfo_exists():
+                    func(*args)
+            except tk.TclError:
+                if self.winfo_exists():
+                    raise
+        return super().after(ms, guarded)
 
     def close(self, answer):
         self.answer = answer
