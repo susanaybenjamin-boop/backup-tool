@@ -1,4 +1,4 @@
-; Inno Setup Script para BackupTool. Usar build.ps1, que pasa la version de version.py.
+﻿; Inno Setup Script para BackupTool. Usar build.ps1, que pasa la version de version.py.
 
 #ifndef MyAppVersion
   #error Compila con build.ps1: hace falta /DMyAppVersion=x.y.z
