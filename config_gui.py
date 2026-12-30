@@ -93,7 +93,7 @@ class App(ui.AdaptiveWindow):
         ctk.set_appearance_mode(self.config_data.appearance)
         super().__init__(fg_color=ui.BG)
         self.title("BackupTool")
-        ico = os.path.join(getattr(sys, "_MEIPASS", APP_DIR), "app.ico")
+        self.icon_file = ico = os.path.join(getattr(sys, "_MEIPASS", APP_DIR), "app.ico")
         if os.path.exists(ico):
             self.iconbitmap(ico)
         self.logger = setup_logger()
@@ -152,6 +152,7 @@ class App(ui.AdaptiveWindow):
         self.version_label = ctk.CTkLabel(self.side, text=f"Versión {APP_VERSION}",
                                           font=ui.font(12), text_color=ui.SIDE_TEXT)
         self.version_label.pack(side="bottom", pady=14)
+        self.copying = CopyStatus(self.side, lambda: self.show("home"))
 
     def _build_savebar(self):
         self.savebar = ctk.CTkFrame(self, fg_color=ui.CARD, corner_radius=0, border_width=1,
@@ -168,6 +169,7 @@ class App(ui.AdaptiveWindow):
             self.side.configure(width=200 if wide else 62)
             self.brand.configure(text="BackupTool" if wide else "")
             self.version_label.configure(text=f"Versión {APP_VERSION}" if wide else APP_VERSION)
+            self.copying.layout(wide)
             for key, text in PAGES:
                 self.nav[key].configure(text=text if wide else "", anchor="w" if wide else "center")
             for page in self.pages.values():
@@ -240,6 +242,7 @@ class App(ui.AdaptiveWindow):
         progress = read_json(PROGRESS_FILE) if is_running("motor") else None
         status = read_json(STATUS_FILE, {}) or {}
         self.pages["home"].update_state(status, progress)
+        self.copying.update_state(status, progress)
         try:
             log_time = os.path.getmtime(LOG_FILE)
         except OSError:
@@ -457,6 +460,66 @@ class App(ui.AdaptiveWindow):
                 return
         self._save()
         self.destroy()
+
+
+class CopyStatus(ctk.CTkFrame):
+    """Copia en curso, en el menu lateral: se ve desde cualquier pagina y al pulsar lleva a Inicio."""
+
+    RESULTS = {"ok": "Copia terminada", "avisos": "Terminada, con avisos", "error": "La copia ha fallado"}
+    SHOW_RESULT = 6  # segundos
+
+    def __init__(self, side, on_click):
+        super().__init__(side, fg_color=ui.SIDE_ON, corner_radius=8)
+        self.icon = ctk.CTkLabel(self, text="", height=22)
+        self.head = ctk.CTkLabel(self, text="", anchor="w", height=20, font=ui.font(13, "bold"),
+                                 text_color="#ffffff")
+        self.line = ctk.CTkLabel(self, text="", anchor="w", height=18, font=ui.font(11),
+                                 text_color=ui.SIDE_TEXT)
+        self.bar = ctk.CTkProgressBar(self, height=5, width=20, progress_color="#4cc38a",
+                                      fg_color=ui.SIDE)
+        self.wide, self.state, self.until = True, None, 0
+        for w in (self, self.icon, self.head, self.line, self.bar):
+            w.bind("<Button-1>", lambda e: on_click())
+            w.configure(cursor="hand2")
+
+    def layout(self, wide):
+        self.wide = wide
+        for w in (self.icon, self.head, self.line, self.bar):
+            w.pack_forget()
+        if wide:
+            self.head.pack(fill="x", padx=12, pady=(8, 0))
+            self.line.pack(fill="x", padx=12)
+        else:
+            self.icon.pack(pady=(8, 2))
+        self.bar.pack(fill="x", padx=12 if wide else 7, pady=(4, 10))
+        if self.state:
+            self.pack_configure(padx=10 if wide else 6)
+
+    def update_state(self, status, progress):
+        now = time.monotonic()
+        if progress:
+            total, done = progress.get("total") or 0, progress.get("done") or 0
+            self._show("busy", "Copiando…", progress["source"])
+            self.bar.set(done / total if total else 0)
+            self.until = now + self.SHOW_RESULT
+        elif self.state and now < self.until:
+            result = status.get("result", "ok")
+            self._show(result, self.RESULTS.get(result, ""), "Pulsa para ver el resumen")
+            self.bar.set(1)
+        elif self.state:
+            self.state = None
+            self.pack_forget()
+
+    def _show(self, state, head, line):
+        if self.line.cget("text") != line:
+            self.line.configure(text=line)
+        if state == self.state:
+            return
+        if not self.state:
+            self.pack(side="bottom", fill="x", padx=10 if self.wide else 6)
+        self.state = state
+        self.head.configure(text=head)
+        self.icon.configure(image=ui.icon(state, "#ffffff", 18))
 
 
 class PageBase:

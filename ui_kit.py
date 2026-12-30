@@ -19,6 +19,7 @@ TEXT = ("#16211b", "#e9efec")
 MUTED = ("#5a6a62", "#9cada4")
 ACCENT = ("#1a7a4c", "#2f9d68")
 ACCENT_HOVER = ("#146340", "#278758")
+KNOB = ("#0f4a2e", "#ffffff")  # blanco se perderia sobre la tarjeta blanca
 CHOSEN = ("#b9dcc8", "#2b6f4c")
 SOFT = ("#e8efeb", "#26322c")
 SOFT_HOVER = ("#dbe5df", "#304038")
@@ -134,7 +135,7 @@ def entry(master, variable, width=160, **kw):
 def switch(master, text, variable, command=None):
     return ctk.CTkSwitch(master, text=text, variable=variable, command=command, font=font(),
                          text_color=TEXT, progress_color=ACCENT,
-                         fg_color=THUMB, button_color="#ffffff", button_hover_color="#ffffff")
+                         fg_color=THUMB, button_color=KNOB, button_hover_color=KNOB)
 
 
 class ScrollPage(ctk.CTkScrollableFrame):
@@ -203,6 +204,10 @@ class Dialog(ctk.CTkToplevel):
         self.withdraw()
         self.title(title)
         self.transient(app)
+        try:
+            self.iconbitmap(app.icon_file)
+        except tk.TclError:
+            pass  # sin icono propio, pero el dialogo sale
         self.resizable(False, False)
         self.foot = ctk.CTkFrame(self, fg_color="transparent")
         self.foot.pack(side="bottom", fill="x", padx=22, pady=(8, 18))

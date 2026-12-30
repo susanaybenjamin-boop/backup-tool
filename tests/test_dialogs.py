@@ -18,7 +18,11 @@ def window():
     patch.setattr(permissions, "granted", lambda: False)
     patch.setattr(config_gui.App, "background", lambda *a: None)
     patch.setattr(config_gui.App, "ensure_watcher", lambda self: None)
+    poll = config_gui.App._poll
+    patch.setattr(config_gui.App, "_poll", lambda self: None)
     app = config_gui.App()
+    app.update()
+    patch.setattr(config_gui.App, "_poll", poll)
     app.errors = []
     patch.setattr(app, "report_callback_exception", lambda *e: app.errors.append(e[1]))
     app.update()
@@ -137,3 +141,28 @@ def test_progreso_de_la_actualizacion(app, monkeypatch):
     app.wait_variable(done)
     assert shown == [("No se pudo actualizar", "Sin red")] and not states
     assert not [w for w in app.winfo_children() if isinstance(w, tkinter.Toplevel)]
+
+
+def test_progreso_visible_en_todas_las_paginas(app, monkeypatch):
+    side, clock, progress = app.copying, [100.0], [None]
+    monkeypatch.setattr(config_gui.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(config_gui, "is_running", lambda name: progress[0] is not None)
+    monkeypatch.setattr(config_gui, "read_json", lambda path, default=None: (
+        progress[0] if path == config_gui.PROGRESS_FILE else {"result": "avisos"}))
+    monkeypatch.setattr(app, "after", lambda *a: None)  # refresco a mano, sin repetirse
+    for wide in (True, False):
+        app.wide = None
+        app.on_layout(1200 if wide else 700)
+        progress[0] = {"source": "Documents", "phase": "Copiando", "total": 10, "done": 4}
+        app._poll()
+        for page in app.pages:
+            app.show(page)
+            app.update()
+            assert side.winfo_viewable() and side.bar.get() == 0.4
+        progress[0] = None
+        app._poll()     # al terminar ensena el resultado
+        assert side.head.cget("text") == "Terminada, con avisos"
+        clock[0] += 10
+        app._poll()     # y luego se quita
+        app.update()
+        assert not side.winfo_viewable()
