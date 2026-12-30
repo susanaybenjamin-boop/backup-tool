@@ -1,0 +1,11 @@
+__pycache__/
+build/
+build2/
+dist/
+dist2/
+installer_output/
+logs/
+config/
+.claude/
+*.log
+.pytest_cache/
