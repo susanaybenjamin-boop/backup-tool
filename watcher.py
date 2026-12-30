@@ -1,398 +1,332 @@
-"""Vigilante de cambios con icono en bandeja del sistema.
+"""Vigilante: icono en la bandeja y unico automatismo de copia.
 
-Detecta modificaciones en las carpetas origen y lanza el backup
-tras un periodo de inactividad (debounce). Diseñado para el caso
-en que el disco de destino está siempre conectado.
+Copia solo los origenes que han cambiado, tras un rato de calma; una vez por hora, al
+arrancar y al reconectar el disco hace una pasada completa por si se escapo algo.
 """
 
-import ctypes
+import fnmatch
 import os
 import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 
-try:
-    import pystray
-    from PIL import Image, ImageDraw
-    HAS_TRAY = True
-except ImportError:
-    HAS_TRAY = False
+import pystray
+from watchdog.events import FileSystemEventHandler
+from watchdog.observers import Observer
 
-try:
-    from watchdog.observers import Observer
-    from watchdog.events import FileSystemEventHandler
-    HAS_WATCHDOG = True
-except ImportError:
-    HAS_WATCHDOG = False
-
+import permissions
+import updater
 from backup_config import BackupConfig
-from constants import APP_DIR, CONFIG_DIR, LOG_FILE, WATCHER_LOCK_FILE
+from constants import (
+    APP_DIR, CONFIG_FILE, EXIT_BUSY, EXIT_NO_DRIVE, EXIT_OK, EXIT_WARNINGS, FROZEN, REOPEN_FLAG,
+    STATUS_FILE, UPDATER_TASK_NAME,
+)
 from drive_detector import find_target_drive
 from logger_setup import setup_logger
+from winutil import NO_WINDOW, SingleInstance, is_running, read_json, remove_file
 
-_SKIP_EXTS = {'.tmp', '.lock', '.swp', '.pyc', '.part', '.crdownload'}
-_SKIP_PREFIXES = ('~', '.')
+SKIP = ["~*", "*.tmp", "*.lock", "*.swp", "*.pyc", "*.part", "*.crdownload", "*.log"]
+MAX_WAIT = 600            # aunque no dejen de llegar cambios, no esperar mas de 10 minutos
+FULL_EVERY = 3600
+UPDATE_EVERY = 6 * 3600
+STALE_DAYS = 3
+COLORS = {"ok": "#1f9d63", "busy": "#3b82f6", "paused": "#7b8794", "avisos": "#d98a00",
+          "error": "#d64545"}
 
 
-class _ChangeHandler(FileSystemEventHandler):
-    def __init__(self, on_change):
+def program(name):
+    """Orden para lanzar otro de los programas, instalado o desde el codigo."""
+    if FROZEN:
+        return [os.path.join(APP_DIR, name + ".exe")]
+    script = {"BackupEngine": "backup_engine.py", "BackupConfig": "config_gui.py",
+              "BackupWatcher": "watcher.py"}[name]
+    return [sys.executable, os.path.join(APP_DIR, script)]
+
+
+def make_icon(color):
+    from icon import draw_icon
+    return draw_icon(64, color)
+
+
+class Schedule:
+    """Decide cuando toca copiar. Sin hilos ni reloj propio, para poder probarlo."""
+
+    def __init__(self, now, debounce, min_interval):
+        self.debounce, self.min_interval = debounce, min_interval
+        self.pending = set()
+        self.first = self.last = 0
+        self.last_end = None
+        self.next_full = now + 60
+
+    def change(self, name, now):
+        if not self.pending:
+            self.first = now
+        self.pending.add(name)
+        self.last = now
+
+    def due(self, now):
+        """None, "full" o el conjunto de origenes que toca copiar."""
+        if now >= self.next_full:
+            return "full"
+        if not self.pending:
+            return None
+        if self.last_end is not None and now - self.last_end < self.min_interval:
+            return None
+        if now - self.last >= self.debounce or now - self.first >= MAX_WAIT:
+            return set(self.pending)
+        return None
+
+    def started(self):
+        taken, self.pending = self.pending, set()
+        return taken
+
+    def finished(self, now, full, done, taken):
+        self.last_end = now
+        if not done:
+            self.pending |= taken
+        if full:
+            self.next_full = now + (FULL_EVERY if done else 300)
+
+
+class ChangeHandler(FileSystemEventHandler):
+    def __init__(self, on_change, patterns):
         super().__init__()
         self._on_change = on_change
+        self._patterns = [p.lower() for p in SKIP + patterns]
 
     def on_any_event(self, event):
-        if event.is_directory:
+        if event.event_type not in ("created", "modified", "deleted", "moved"):
             return
-        name = os.path.basename(getattr(event, 'src_path', ''))
-        if not name:
+        if event.is_directory and event.event_type == "modified":
             return
-        ext = os.path.splitext(name)[1].lower()
-        if ext in _SKIP_EXTS or name.startswith(_SKIP_PREFIXES):
-            return
-        self._on_change()
+        paths = [p for p in (event.src_path, getattr(event, "dest_path", "")) if p]
+        if any(not self.ignored(p) for p in paths):
+            self._on_change()
 
-
-def _make_icon(color: str = "green") -> "Image.Image":
-    """Genera un icono 64×64 px para la bandeja."""
-    palette = {
-        "green": (34, 197, 94),
-        "blue":  (59, 130, 246),
-        "gray":  (120, 120, 120),
-        "red":   (239, 68, 68),
-    }
-    rgb = palette.get(color, (34, 197, 94))
-    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    # Círculo de fondo
-    d.ellipse([2, 2, 62, 62], fill=rgb + (255,))
-    # Letra "B" blanca
-    d.rectangle([18, 16, 25, 48], fill=(255, 255, 255, 255))
-    d.rectangle([18, 16, 38, 24], fill=(255, 255, 255, 255))
-    d.rectangle([18, 30, 36, 37], fill=(255, 255, 255, 255))
-    d.rectangle([18, 40, 40, 48], fill=(255, 255, 255, 255))
-    d.arc([25, 15, 43, 33], start=270, end=90, fill=(255, 255, 255, 255), width=4)
-    d.arc([25, 30, 44, 49], start=270, end=90, fill=(255, 255, 255, 255), width=4)
-    return img
+    def ignored(self, path):
+        return any(fnmatch.fnmatchcase(part, p)
+                   for part in os.path.normpath(path).lower().split("\\")[1:]
+                   for p in self._patterns)
 
 
 class BackupWatcher:
     def __init__(self):
-        self.logger = setup_logger("backup_watcher")
+        self.logger = setup_logger()
         self.config = BackupConfig.load()
-        self._paused = False
-        self._backup_running = False
-        self._status = "Iniciando…"
-        self._timer: threading.Timer | None = None
-        self._lock = threading.Lock()
-        self._observer: Observer | None = None
-        self._icon: "pystray.Icon | None" = None
-        self._drive_was_present: bool | None = None  # None = estado desconocido inicial
+        self.config_time = self._config_mtime()
+        self.schedule = Schedule(time.monotonic(), 0, 0)
+        self.lock = threading.Lock()
+        self.observer = None
+        self.icon = None
+        self.paused = False
+        self.running = False
+        self.connected = None
+        self.last_result = (read_json(STATUS_FILE, {}) or {}).get("result", "ok")
+        self.update_at = time.monotonic() + 120
+        self.stale_at = time.monotonic() + 600
+        self._shown = None
 
-    # ------------------------------------------------------------------ #
-    # Punto de entrada                                                     #
-    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _config_mtime():
+        try:
+            return os.path.getmtime(CONFIG_FILE)
+        except OSError:
+            return 0
+
+    # ----- vigilancia -----
+
+    def apply_config(self):
+        self.schedule.debounce = max(5, self.config.watch_debounce_seconds)
+        self.schedule.min_interval = max(0, self.config.min_interval_minutes) * 60
+        if self.observer:
+            self.observer.stop()
+            self.observer.join(5)
+        self.observer = Observer()
+        for source in self.config.sources:
+            path, name = source["path"], source["dest"]
+            folder = path if os.path.isdir(path) else os.path.dirname(path)
+            if not os.path.isdir(folder):
+                self.logger.warning(f"No se puede vigilar, no existe: {path}")
+                continue
+            handler = ChangeHandler(lambda n=name: self.on_change(n), self.config.exclude_patterns)
+            try:
+                self.observer.schedule(handler, folder, recursive=folder == path)
+            except OSError as e:
+                self.logger.warning(f"No se puede vigilar {path}: {e}")
+        self.observer.start()
+
+    def on_change(self, name):
+        if not self.paused:
+            with self.lock:
+                self.schedule.change(name, time.monotonic())
+
+    # ----- bucle -----
+
+    def loop(self):
+        ticks = 0
+        while True:
+            try:
+                self.tick(ticks)
+            except Exception as e:
+                self.logger.error(f"Error en el vigilante: {e}", exc_info=True)
+            ticks += 1
+            time.sleep(1)
+
+    def tick(self, ticks):
+        now = time.monotonic()
+        if ticks % 5 == 0 and self._config_mtime() != self.config_time:
+            self.config_time = self._config_mtime()
+            self.config = BackupConfig.load()
+            if not self.config.auto_start:
+                self.logger.info("Copia automatica desactivada en Ajustes; el vigilante se cierra.")
+                self.quit()
+                return
+            self.apply_config()
+            self.schedule.next_full = min(self.schedule.next_full, now + 5)
+        if ticks % 20 == 0:
+            connected = bool(find_target_drive(self.config))
+            if connected and self.connected is False:
+                self.logger.info("Disco de destino conectado.")
+                self.schedule.next_full = now
+            self.connected = connected
+            self.refresh()
+        if now >= self.update_at:
+            self.update_at = now + UPDATE_EVERY
+            threading.Thread(target=self.auto_update, daemon=True).start()
+        if now >= self.stale_at:
+            self.stale_at = now + 24 * 3600
+            self.warn_if_stale()
+        if self.paused or self.running or not self.connected or not self.config.sources:
+            return
+        with self.lock:
+            due = self.schedule.due(now)
+        if due:
+            self.start_backup(due)
+
+    def start_backup(self, due="full"):
+        if self.running:
+            return
+        self.running = True
+        threading.Thread(target=self._backup, args=(due,), daemon=True).start()
+
+    def _backup(self, due):
+        full, code = due == "full", None
+        with self.lock:
+            taken = self.schedule.started()
+        self.refresh()
+        try:
+            cmd = program("BackupEngine")
+            for name in [] if full else sorted(due):
+                cmd += ["--only", name]
+            code = subprocess.run(cmd, creationflags=NO_WINDOW).returncode
+        except OSError as e:
+            self.logger.error(f"No se pudo lanzar el motor: {e}")
+        finally:
+            with self.lock:
+                done = code not in (None, EXIT_BUSY, EXIT_NO_DRIVE)
+                self.schedule.finished(time.monotonic(), full, done, taken)
+            self.running = False
+        if code not in (EXIT_BUSY, EXIT_NO_DRIVE):
+            result = {EXIT_OK: "ok", EXIT_WARNINGS: "avisos"}.get(code, "error")
+            result = (read_json(STATUS_FILE, {}) or {}).get("result", result) if code is not None else "error"
+            if result == "error" and self.last_result != "error":
+                self.notify("La copia ha fallado. Abre BackupTool para ver el motivo.")
+            self.last_result = result
+        self.refresh()
+
+    def warn_if_stale(self):
+        when = (read_json(STATUS_FILE, {}) or {}).get("when")
+        if when and (datetime.now() - datetime.fromisoformat(when)).days >= STALE_DAYS:
+            self.notify(f"Llevas mas de {STALE_DAYS} dias sin copia de seguridad. Conecta el disco.")
+
+    # ----- actualizaciones -----
+
+    def auto_update(self):
+        if not self.config.auto_update or not updater.installed():
+            return
+        info = updater.check()
+        if info.state == "failed":
+            self.logger.warning(f"No se pudo comprobar si hay actualizacion: {info.error}")
+        if info.state != "new" or updater.recently_tried(info.version):
+            return
+        if is_running("app"):
+            self.update_at = time.monotonic() + 1800  # la aplicacion abierta ya lo ofrece
+            return
+        self.logger.info(f"Instalando la version {info.version}")
+        if not permissions.run_task(UPDATER_TASK_NAME):
+            self.logger.warning("Faltan permisos para actualizar; se piden al guardar en la aplicacion.")
+
+    # ----- bandeja -----
+
+    def state(self):
+        if self.running:
+            return "busy", "Copiando..."
+        if self.paused:
+            return "paused", "En pausa"
+        if not self.connected:
+            return "paused", "Disco no conectado"
+        return self.last_result, {"ok": "Todo protegido", "avisos": "Copiado con avisos",
+                                  "error": "La ultima copia fallo"}.get(self.last_result, "")
+
+    def refresh(self):
+        shown = self.state()
+        if self.icon and shown != self._shown:
+            self._shown = shown
+            self.icon.icon = make_icon(COLORS.get(shown[0], COLORS["ok"]))
+            self.icon.title = f"BackupTool - {shown[1]}"
+            self.icon.update_menu()
+
+    def notify(self, text):
+        try:
+            self.icon.notify(text, "BackupTool")
+        except Exception as e:
+            self.logger.warning(f"No se pudo mostrar el aviso: {e}")
+
+    def open_app(self, *_):
+        subprocess.Popen(program("BackupConfig"))
+
+    def toggle_pause(self, *_):
+        self.paused = not self.paused
+        if not self.paused:
+            self.schedule.next_full = time.monotonic()  # recoger lo ocurrido en la pausa
+        self.refresh()
+
+    def quit(self, *_):
+        if self.icon:
+            self.icon.stop()
 
     def run(self):
-        if not self._acquire_lock():
-            # Ya hay una instancia corriendo; salir silenciosamente.
-            sys.exit(0)
-
-        self.logger.info("=== BackupWatcher iniciado ===")
-
-        if not HAS_WATCHDOG:
-            self.logger.error("watchdog no instalado. Instala: pip install watchdog")
-            self._release_lock()
-            sys.exit(1)
-
-        self._start_observer()
-        self._start_drive_monitor()
-
-        if HAS_TRAY:
-            self._run_with_tray()
-        else:
-            self.logger.warning("pystray/Pillow no disponible; ejecutando sin bandeja.")
-            try:
-                while True:
-                    time.sleep(60)
-            except KeyboardInterrupt:
-                pass
-            self._shutdown()
-
-    # ------------------------------------------------------------------ #
-    # Observer (watchdog)                                                  #
-    # ------------------------------------------------------------------ #
-
-    def _start_observer(self):
-        self._observer = Observer()
-        count = 0
-        for src in self.config.sources:
-            path = src.get("path", "")
-            if os.path.isdir(path):
-                self._observer.schedule(_ChangeHandler(self._on_change), path, recursive=True)
-                count += 1
-                self.logger.info(f"Vigilando: {path}")
-            else:
-                self.logger.warning(f"Origen no encontrado (se omite): {path}")
-        self._observer.start()
-        self._set_status(f"Vigilando {count} carpeta(s)")
-        self.logger.info(f"Observer iniciado — {count} carpeta(s) vigilada(s)")
-
-    # ------------------------------------------------------------------ #
-    # Monitor de reconexión del disco destino                              #
-    # ------------------------------------------------------------------ #
-
-    def _start_drive_monitor(self):
-        """Hilo que detecta cuando el disco destino se reconecta y lanza backup."""
-        def _poll():
-            while True:
-                time.sleep(20)
-                try:
-                    present = bool(find_target_drive(self.config))
-                    if present and self._drive_was_present is False:
-                        # El disco acaba de reconectarse
-                        self.logger.info("Disco destino reconectado — lanzando backup de sincronización")
-                        self._set_status("Disco reconectado · sincronizando…")
-                        if not self._backup_running and not self._paused:
-                            threading.Thread(target=self._do_backup, daemon=True).start()
-                    self._drive_was_present = present
-                except Exception:
-                    pass
-
-        t = threading.Thread(target=_poll, daemon=True)
-        t.start()
-
-    # ------------------------------------------------------------------ #
-    # Lógica de cambio + debounce                                          #
-    # ------------------------------------------------------------------ #
-
-    def _on_change(self):
-        if self._paused or self._backup_running:
+        instance = SingleInstance("vigilante")
+        if not self.config.auto_start or not instance.acquire():
             return
-        debounce = getattr(self.config, "watch_debounce_seconds", 30)
-        with self._lock:
-            if self._timer:
-                self._timer.cancel()
-            self._timer = threading.Timer(debounce, self._do_backup)
-            self._timer.daemon = True
-            self._timer.start()
-        self._set_status(f"Cambios detectados · backup en {debounce}s…")
+        self.logger.info("Vigilante iniciado")
+        item = pystray.MenuItem
+        self.icon = pystray.Icon("BackupTool", make_icon(COLORS["ok"]), "BackupTool", pystray.Menu(
+            item(lambda _: self.state()[1], None, enabled=False),
+            pystray.Menu.SEPARATOR,
+            item("Abrir BackupTool", self.open_app, default=True),
+            item("Copiar ahora", lambda *_: self.start_backup()),
+            item(lambda _: "Reanudar" if self.paused else "Pausar", self.toggle_pause),
+            pystray.Menu.SEPARATOR,
+            item("Salir", self.quit)))
+        if os.path.exists(REOPEN_FLAG):  # la aplicacion se cerro para actualizarse
+            remove_file(REOPEN_FLAG)
+            self.open_app()
 
-    def _do_backup(self):
-        self._backup_running = True
-        self._set_status("Ejecutando backup…")
-        self.logger.info("Lanzando backup por cambios detectados")
+        def ready(icon):
+            icon.visible = True
+            self.apply_config()
+            self.loop()
 
-        # Recargar config por si cambió mientras el watcher corría
-        self.config = BackupConfig.load()
-
-        if not find_target_drive(self.config):
-            self.logger.info("Disco destino no conectado — backup pospuesto")
-            self._set_status("Disco no conectado · esperando cambios…")
-            self._backup_running = False
-            return
-
-        try:
-            if getattr(sys, "frozen", False):
-                exe = os.path.join(os.path.dirname(sys.executable), "BackupEngine.exe")
-                cmd = [exe]
-            else:
-                cmd = [sys.executable, os.path.join(APP_DIR, "backup_engine.py")]
-
-            proc = subprocess.run(
-                cmd,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-                timeout=7200,
-            )
-            if proc.returncode == 0:
-                self._set_status(f"OK · {time.strftime('%H:%M')}")
-                self.logger.info("Backup por vigilancia completado")
-            elif proc.returncode == 2:
-                # Otro backup ya estaba en curso; no es un error
-                self._set_status(f"Vigilando {len(self.config.sources)} carpeta(s)")
-                self.logger.info("Backup ya en curso, se omite este disparo")
-            else:
-                self._set_status(f"Errores · {time.strftime('%H:%M')}")
-                self.logger.warning(f"Backup terminó con código {proc.returncode}")
-        except subprocess.TimeoutExpired:
-            self._set_status("Timeout en backup")
-            self.logger.error("Timeout esperando al motor de backup")
-        except Exception as e:
-            self._set_status("Error en backup")
-            self.logger.error(f"Error lanzando backup: {e}")
-        finally:
-            self._backup_running = False
-
-    # ------------------------------------------------------------------ #
-    # Bandeja del sistema                                                  #
-    # ------------------------------------------------------------------ #
-
-    def _run_with_tray(self):
-        from pystray import Icon, Menu, MenuItem as MI
-
-        def toggle_pause(icon, item):
-            self._paused = not self._paused
-            if self._paused:
-                with self._lock:
-                    if self._timer:
-                        self._timer.cancel()
-                        self._timer = None
-                self._set_status("Pausado")
-                self.logger.info("Vigilancia pausada por el usuario")
-            else:
-                self._set_status(f"Vigilando {len(self.config.sources)} carpeta(s)")
-                self.logger.info("Vigilancia reanudada por el usuario")
-
-        def run_now(icon, item):
-            if not self._backup_running:
-                threading.Thread(target=self._do_backup, daemon=True).start()
-
-        def show_log_window(icon=None, item=None):
-            def _open():
-                import tkinter as tk
-                from tkinter import scrolledtext
-
-                root = tk.Tk()
-                root.title("BackupTool — Logs recientes")
-                root.geometry("800x420")
-                root.resizable(True, True)
-
-                # Barra superior con estado y botón actualizar
-                top = tk.Frame(root)
-                top.pack(fill=tk.X, padx=8, pady=(8, 0))
-                lbl_status = tk.Label(top, text=f"Estado: {self._status}", anchor="w")
-                lbl_status.pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-                txt = scrolledtext.ScrolledText(
-                    root, wrap=tk.WORD, font=("Consolas", 9), state=tk.DISABLED
-                )
-                txt.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
-
-                def _load():
-                    try:
-                        with open(LOG_FILE, encoding="utf-8") as f:
-                            lines = f.readlines()
-                        content = "".join(lines[-80:])
-                    except (OSError, FileNotFoundError):
-                        content = "(No hay logs disponibles)"
-                    txt.config(state=tk.NORMAL)
-                    txt.delete("1.0", tk.END)
-                    txt.insert(tk.END, content)
-                    txt.see(tk.END)
-                    txt.config(state=tk.DISABLED)
-                    lbl_status.config(text=f"Estado: {self._status}")
-
-                btn_frame = tk.Frame(root)
-                btn_frame.pack(fill=tk.X, padx=8, pady=(0, 8))
-                tk.Button(btn_frame, text="Actualizar", command=_load).pack(side=tk.LEFT)
-                tk.Button(btn_frame, text="Cerrar", command=root.destroy).pack(side=tk.RIGHT)
-
-                _load()
-                root.mainloop()
-
-            threading.Thread(target=_open, daemon=True).start()
-
-        def open_log(icon, item):
-            try:
-                os.startfile(LOG_FILE)
-            except Exception:
-                pass
-
-        def quit_app(icon, item):
-            self.logger.info("Watcher detenido por el usuario")
-            icon.stop()
-
-        menu = Menu(
-            MI(lambda _: f"Estado: {self._status}", None, enabled=False),
-            Menu.SEPARATOR,
-            MI("Ver logs recientes", show_log_window, default=True),
-            MI("Ejecutar backup ahora", run_now),
-            MI(
-                lambda _: "Reanudar vigilancia" if self._paused else "Pausar vigilancia",
-                toggle_pause,
-            ),
-            Menu.SEPARATOR,
-            MI("Abrir log completo", open_log),
-            MI("Salir", quit_app),
-        )
-
-        self._icon = Icon(
-            "BackupTool",
-            _make_icon("green"),
-            f"BackupTool · {self._status}",
-            menu,
-        )
-        self._icon.run()   # bloqueante; retorna cuando se llama icon.stop()
-        self._shutdown()
-
-    def _set_status(self, msg: str):
-        self._status = msg
-        if self._icon is None:
-            return
-        if self._backup_running:
-            color = "blue"
-        elif self._paused:
-            color = "gray"
-        elif "Error" in msg or "Timeout" in msg:
-            color = "red"
-        else:
-            color = "green"
-        self._icon.icon = _make_icon(color)
-        self._icon.title = f"BackupTool · {msg}"
-
-    # ------------------------------------------------------------------ #
-    # Apagado limpio                                                       #
-    # ------------------------------------------------------------------ #
-
-    def _shutdown(self):
-        with self._lock:
-            if self._timer:
-                self._timer.cancel()
-        if self._observer:
-            self._observer.stop()
-            self._observer.join()
-        self._release_lock()
-        self.logger.info("=== BackupWatcher detenido ===")
-
-    # ------------------------------------------------------------------ #
-    # Lock de instancia única                                              #
-    # ------------------------------------------------------------------ #
-
-    def _acquire_lock(self) -> bool:
-        os.makedirs(os.path.dirname(WATCHER_LOCK_FILE), exist_ok=True)
-        if os.path.exists(WATCHER_LOCK_FILE):
-            try:
-                with open(WATCHER_LOCK_FILE) as f:
-                    pid = int(f.read().strip())
-                # Verificar si el proceso sigue vivo (Windows API)
-                SYNCHRONIZE = 0x00100000
-                handle = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, pid)
-                if handle:
-                    ctypes.windll.kernel32.CloseHandle(handle)
-                    return False   # proceso vivo → ya hay una instancia
-                os.remove(WATCHER_LOCK_FILE)
-            except (OSError, ValueError):
-                try:
-                    os.remove(WATCHER_LOCK_FILE)
-                except OSError:
-                    pass
-        try:
-            with open(WATCHER_LOCK_FILE, "x") as f:
-                f.write(str(os.getpid()))
-            return True
-        except FileExistsError:
-            return False
-
-    def _release_lock(self):
-        try:
-            if os.path.exists(WATCHER_LOCK_FILE):
-                os.remove(WATCHER_LOCK_FILE)
-        except OSError:
-            pass
-
-
-def main():
-    BackupWatcher().run()
+        self.icon.run(setup=ready)
+        if self.observer:
+            self.observer.stop()
+        self.logger.info("Vigilante detenido")
+        instance.release()
+        os._exit(0)  # el hilo del bucle no termina por si solo
 
 
 if __name__ == "__main__":
-    main()
+    BackupWatcher().run()

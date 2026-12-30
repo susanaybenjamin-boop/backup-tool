@@ -1,6 +1,7 @@
 __pycache__/
 build/
 build2/
+!build.spec
 dist/
 dist2/
 installer_output/

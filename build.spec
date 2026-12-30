@@ -1,105 +1,43 @@
 # -*- mode: python ; coding: utf-8 -*-
-# PyInstaller spec para generar BackupConfig.exe y BackupEngine.exe
+# PyInstaller: genera los cuatro programas en dist/BackupTool. Usar build.ps1.
 
 import os
+import re
 
-block_cipher = None
-project_dir = SPECPATH
+from PyInstaller.utils.win32.versioninfo import (
+    FixedFileInfo, StringFileInfo, StringStruct, StringTable, VarFileInfo, VarStruct, VSVersionInfo)
 
-# ===== BackupEngine (silencioso, ejecutado por Task Scheduler) =====
-a_engine = Analysis(
-    [os.path.join(project_dir, 'backup_engine.py')],
-    pathex=[project_dir],
-    binaries=[],
-    datas=[],
-    hiddenimports=[],
-    hookspath=[],
-    hooksconfig={},
-    runtime_hooks=[],
-    excludes=['tkinter', '_tkinter'],
-    noarchive=False,
-    cipher=block_cipher,
-)
-pyz_engine = PYZ(a_engine.pure, cipher=block_cipher)
-exe_engine = EXE(
-    pyz_engine,
-    a_engine.scripts,
-    [],
-    exclude_binaries=True,
-    name='BackupEngine',
-    debug=False,
-    strip=False,
-    upx=False,
-    console=False,
-)
+here = SPECPATH
+version = re.search(r'"([\d.]+)"', open(os.path.join(here, 'version.py'), encoding='utf-8').read())[1]
+numbers = tuple(([int(n) for n in version.split('.')] + [0, 0, 0, 0])[:4])
+ico = os.path.join(here, 'app.ico')
+NOT_USED = ['numpy', 'setuptools', 'pkg_resources', 'pytest']
 
-# ===== BackupConfig (GUI tkinter) =====
-a_gui = Analysis(
-    [os.path.join(project_dir, 'config_gui.py')],
-    pathex=[project_dir],
-    binaries=[],
-    datas=[],
-    hiddenimports=[],
-    hookspath=[],
-    hooksconfig={},
-    runtime_hooks=[],
-    excludes=[],
-    noarchive=False,
-    cipher=block_cipher,
-)
-pyz_gui = PYZ(a_gui.pure, cipher=block_cipher)
-exe_gui = EXE(
-    pyz_gui,
-    a_gui.scripts,
-    [],
-    exclude_binaries=True,
-    name='BackupConfig',
-    debug=False,
-    strip=False,
-    upx=False,
-    console=False,
-)
 
-# ===== BackupWatcher (bandeja del sistema + watchdog) =====
-a_watcher = Analysis(
-    [os.path.join(project_dir, 'watcher.py')],
-    pathex=[project_dir],
-    binaries=[],
-    datas=[],
-    hiddenimports=[
-        'pystray._win32',
-        'watchdog.observers.winapi',
-        'PIL._tkinter_finder',
-        'tkinter',
-        'tkinter.scrolledtext',
-    ],
-    hookspath=[],
-    hooksconfig={},
-    runtime_hooks=[],
-    excludes=[],
-    noarchive=False,
-    cipher=block_cipher,
-)
-pyz_watcher = PYZ(a_watcher.pure, cipher=block_cipher)
-exe_watcher = EXE(
-    pyz_watcher,
-    a_watcher.scripts,
-    [],
-    exclude_binaries=True,
-    name='BackupWatcher',
-    debug=False,
-    strip=False,
-    upx=False,
-    console=False,
-)
+def info(description):
+    return VSVersionInfo(
+        ffi=FixedFileInfo(filevers=numbers, prodvers=numbers),
+        kids=[StringFileInfo([StringTable('0C0A04B0', [
+            StringStruct('CompanyName', 'BackupTool'), StringStruct('ProductName', 'BackupTool'),
+            StringStruct('FileDescription', description), StringStruct('FileVersion', version),
+            StringStruct('ProductVersion', version)])]),
+            VarFileInfo([VarStruct('Translation', [0x0C0A, 1200])])])
 
-# ===== COLLECT: empaqueta los tres .exe en una carpeta compartida =====
-coll = COLLECT(
-    exe_engine, a_engine.binaries, a_engine.datas,
-    exe_gui, a_gui.binaries, a_gui.datas,
-    exe_watcher, a_watcher.binaries, a_watcher.datas,
-    strip=False,
-    upx=False,
-    upx_exclude=[],
-    name='BackupTool',
-)
+
+parts = []
+for script, name, description, datas, hidden, excludes in (
+    ('backup_engine.py', 'BackupEngine', 'BackupTool - copia de seguridad', [], [],
+     ['tkinter', 'PIL', 'customtkinter']),
+    ('config_gui.py', 'BackupConfig', 'BackupTool', [(ico, '.')], [], []),
+    ('watcher.py', 'BackupWatcher', 'BackupTool - vigilante', [], ['pystray._win32'],
+     ['tkinter', 'customtkinter']),
+    ('updater.py', 'BackupUpdater', 'BackupTool - permisos y actualizaciones', [], ['permissions'],
+     ['tkinter', 'PIL', 'customtkinter']),
+):
+    a = Analysis([os.path.join(here, script)], pathex=[here], datas=datas, hiddenimports=hidden,
+                 excludes=NOT_USED + excludes)
+    exe = EXE(PYZ(a.pure), a.scripts, [], exclude_binaries=True, name=name, console=False, upx=False,
+              icon=ico, version=info(description))
+    parts += [exe, a.binaries, a.datas]
+
+COLLECT(*parts, upx=False, name='BackupTool')
